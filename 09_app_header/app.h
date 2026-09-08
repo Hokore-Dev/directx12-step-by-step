@@ -1,0 +1,55 @@
+#pragma once
+
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+
+#include <d3d12.h>
+#include <dxgi1_6.h>
+#include <wrl/client.h>
+
+using Microsoft::WRL::ComPtr;
+
+const UINT kFrameCount = 2;
+const UINT kWidth = 1280;
+const UINT kHeight = 720;
+
+struct App
+{
+    HWND Hwnd = nullptr;
+
+    ComPtr<IDXGIFactory6> Factory;
+    ComPtr<ID3D12Device> Device;
+    ComPtr<ID3D12CommandQueue> Queue;
+    ComPtr<ID3D12CommandAllocator> Allocator;
+    ComPtr<ID3D12GraphicsCommandList> CmdList;
+
+    ComPtr<IDXGISwapChain3> SwapChain;
+    ComPtr<ID3D12Resource> BackBuffers[kFrameCount];
+    ComPtr<ID3D12DescriptorHeap> RtvHeap;
+    UINT RtvSize = 0;
+
+    ComPtr<ID3D12Fence> Fence;
+    UINT64 FenceValue = 0;
+    HANDLE FenceEvent = nullptr;
+
+    UINT BackBufferIndex = 0;
+
+    unsigned long long Frame = 0;
+};
+
+void Check(HRESULT hr, const char* what);
+
+void AppInit(App& app, const wchar_t* title);
+
+void AppShutdown(App& app);
+
+bool AppPump(App& app);
+
+void WaitForGpu(App& app);
+
+void BeginFrame(App& app, const float clearColor[4]);
+
+void EndFrame(App& app);
+
+void DrainMessages(App& app);

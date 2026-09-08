@@ -1,0 +1,406 @@
+#include "app.h"
+#include "camera.h"
+#include "mesh.h"
+#include "texture.h"
+
+#include <DirectXMath.h>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <stdexcept>
+#include <vector>
+
+using namespace DirectX;
+
+struct ObjectConstants
+{
+    XMFLOAT4X4 World;
+    XMFLOAT4X4 WorldViewProj;
+    XMFLOAT4 TexTransform{ 1.0f, 1.0f, 0.0f, 0.0f };
+    float SamplerIndex = 0.0f;
+    float Pad[3]{};
+};
+
+struct SubMesh
+{
+    uint32_t IndexCount = 0;
+    uint32_t StartIndex = 0;
+    int32_t BaseVertex = 0;
+};
+
+static UINT AlignTo256(UINT bytes)
+{
+    return (bytes + 255) & ~255u;
+}
+
+static void UpdateCamera(Camera& camera, float dt)
+{
+    const float speed = 12.0f * dt;
+    const float turn = 1.8f * dt;
+
+    float forward = 0.0f;
+    float strafe = 0.0f;
+    float updown = 0.0f;
+    if (IsKeyDown('W')) { forward += speed; }
+    if (IsKeyDown('S')) { forward -= speed; }
+    if (IsKeyDown('D')) { strafe += speed; }
+    if (IsKeyDown('A')) { strafe -= speed; }
+    if (IsKeyDown('E')) { updown += speed; }
+    if (IsKeyDown('Q')) { updown -= speed; }
+    camera.Move(forward, strafe, updown);
+
+    float yaw = 0.0f;
+    float pitch = 0.0f;
+    if (IsKeyDown(VK_RIGHT)) { yaw += turn; }
+    if (IsKeyDown(VK_LEFT))  { yaw -= turn; }
+    if (IsKeyDown(VK_UP))    { pitch += turn; }
+    if (IsKeyDown(VK_DOWN))  { pitch -= turn; }
+    camera.Rotate(yaw, pitch);
+}
+
+static ComPtr<ID3D12RootSignature> CreateRootSignature(App& app)
+{
+    D3D12_DESCRIPTOR_RANGE srvRange{};
+    srvRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+    srvRange.NumDescriptors = 1;
+    srvRange.BaseShaderRegister = 0;
+    srvRange.RegisterSpace = 0;
+    srvRange.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
+
+    D3D12_ROOT_PARAMETER params[2]{};
+
+    params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+    params[0].Descriptor.ShaderRegister = 0;
+    params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+    params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    params[1].DescriptorTable.NumDescriptorRanges = 1;
+    params[1].DescriptorTable.pDescriptorRanges = &srvRange;
+    params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+
+    const D3D12_TEXTURE_ADDRESS_MODE modes[4] = {
+        D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+        D3D12_TEXTURE_ADDRESS_MODE_MIRROR,
+        D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        D3D12_TEXTURE_ADDRESS_MODE_BORDER,
+    };
+
+    D3D12_STATIC_SAMPLER_DESC samplers[4]{};
+    for (UINT i = 0; i < 4; ++i)
+    {
+        samplers[i].Filter = D3D12_FILTER_ANISOTROPIC;
+        samplers[i].MaxAnisotropy = 8;
+        samplers[i].AddressU = modes[i];
+        samplers[i].AddressV = modes[i];
+        samplers[i].AddressW = modes[i];
+        samplers[i].BorderColor = D3D12_STATIC_BORDER_COLOR_OPAQUE_BLACK;
+        samplers[i].MaxLOD = D3D12_FLOAT32_MAX;
+        samplers[i].ShaderRegister = i;
+        samplers[i].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    }
+
+    D3D12_ROOT_SIGNATURE_DESC desc{};
+    desc.NumParameters = _countof(params);
+    desc.pParameters = params;
+    desc.NumStaticSamplers = _countof(samplers);
+    desc.pStaticSamplers = samplers;
+    desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+
+    ComPtr<ID3DBlob> blob;
+    ComPtr<ID3DBlob> error;
+    Check(D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1_0, &blob, &error),
+          "D3D12SerializeRootSignature");
+
+    ComPtr<ID3D12RootSignature> rootSig;
+    Check(app.Device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(),
+                                          IID_PPV_ARGS(&rootSig)),
+          "CreateRootSignature");
+    return rootSig;
+}
+
+static ComPtr<ID3D12PipelineState> CreatePso(App& app, ID3D12RootSignature* rootSig)
+{
+    ComPtr<ID3DBlob> vs = CompileShader(L"shaders/object.hlsl", "VSMain", "vs_5_0");
+    ComPtr<ID3DBlob> ps = CompileShader(L"shaders/object.hlsl", "PSMain", "ps_5_0");
+
+    const D3D12_INPUT_ELEMENT_DESC inputLayout[] = {
+        { "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT,    0, 0,
+          D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
+        { "NORMAL",   0, DXGI_FORMAT_R32G32B32_FLOAT,    0, D3D12_APPEND_ALIGNED_ELEMENT,
+          D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
+        { "TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT,       0, D3D12_APPEND_ALIGNED_ELEMENT,
+          D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
+        { "COLOR",    0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, D3D12_APPEND_ALIGNED_ELEMENT,
+          D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
+    };
+
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC pso{};
+    pso.pRootSignature = rootSig;
+    pso.InputLayout = { inputLayout, _countof(inputLayout) };
+    pso.VS = { vs->GetBufferPointer(), vs->GetBufferSize() };
+    pso.PS = { ps->GetBufferPointer(), ps->GetBufferSize() };
+    pso.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+    pso.RasterizerState.CullMode = D3D12_CULL_MODE_BACK;
+    pso.RasterizerState.FrontCounterClockwise = FALSE;
+    pso.RasterizerState.DepthClipEnable = TRUE;
+    pso.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+    pso.DepthStencilState.DepthEnable = TRUE;
+    pso.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+    pso.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS;
+    pso.DepthStencilState.StencilEnable = FALSE;
+    pso.SampleMask = UINT_MAX;
+    pso.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    pso.NumRenderTargets = 1;
+    pso.RTVFormats[0] = kBackBufferFormat;
+    pso.DSVFormat = kDepthFormat;
+    pso.SampleDesc.Count = 1;
+
+    ComPtr<ID3D12PipelineState> pipeline;
+    Check(app.Device->CreateGraphicsPipelineState(&pso, IID_PPV_ARGS(&pipeline)),
+          "CreateGraphicsPipelineState");
+    return pipeline;
+}
+
+static ComPtr<ID3D12Resource> CreateUploadBuffer(App& app, const void* data, size_t bytes)
+{
+    D3D12_HEAP_PROPERTIES heap{};
+    heap.Type = D3D12_HEAP_TYPE_UPLOAD;
+
+    D3D12_RESOURCE_DESC desc{};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    desc.Width = bytes;
+    desc.Height = 1;
+    desc.DepthOrArraySize = 1;
+    desc.MipLevels = 1;
+    desc.Format = DXGI_FORMAT_UNKNOWN;
+    desc.SampleDesc.Count = 1;
+    desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+
+    ComPtr<ID3D12Resource> buffer;
+    Check(app.Device->CreateCommittedResource(
+              &heap, D3D12_HEAP_FLAG_NONE, &desc,
+              D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&buffer)),
+          "CreateCommittedResource");
+
+    if (data != nullptr)
+    {
+        void* mapped = nullptr;
+        D3D12_RANGE noRead{ 0, 0 };
+        Check(buffer->Map(0, &noRead, &mapped), "Map");
+        std::memcpy(mapped, data, bytes);
+        buffer->Unmap(0, nullptr);
+    }
+    return buffer;
+}
+
+static void PackMeshes(const std::vector<MeshData>& meshes,
+                       std::vector<MeshVertex>& outVertices,
+                       std::vector<uint16_t>& outIndices,
+                       std::vector<SubMesh>& outSubMeshes)
+{
+    for (const MeshData& mesh : meshes)
+    {
+        SubMesh sub{};
+        sub.IndexCount = mesh.IndexCount();
+        sub.StartIndex = static_cast<uint32_t>(outIndices.size());
+        sub.BaseVertex = static_cast<int32_t>(outVertices.size());
+        outSubMeshes.push_back(sub);
+
+        outVertices.insert(outVertices.end(), mesh.Vertices.begin(), mesh.Vertices.end());
+        outIndices.insert(outIndices.end(), mesh.Indices.begin(), mesh.Indices.end());
+    }
+}
+
+int main()
+{
+    App app;
+
+    try
+    {
+        AppInit(app, L"27 · 샘플러");
+
+        std::printf("\n--- 텍스처 올리기 ---\n");
+        BeginInitCommands(app);
+
+        ComPtr<ID3D12Resource> upload0;
+        ComPtr<ID3D12Resource> checkerTexture = CreateTexture(
+            app, TextureGen::Checkerboard(256, 32, 0xFF3A4048u, 0xFFD8DCE4u), upload0);
+
+        EndInitCommands(app);
+        upload0.Reset();
+
+        D3D12_DESCRIPTOR_HEAP_DESC srvHeapDesc{};
+        srvHeapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        srvHeapDesc.NumDescriptors = 1;
+        srvHeapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+
+        ComPtr<ID3D12DescriptorHeap> srvHeap;
+        Check(app.Device->CreateDescriptorHeap(&srvHeapDesc, IID_PPV_ARGS(&srvHeap)),
+              "CreateDescriptorHeap(SRV)");
+
+        D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+        srvDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        srvDesc.Texture2D.MipLevels = 1;
+
+        app.Device->CreateShaderResourceView(
+            checkerTexture.Get(), &srvDesc,
+            srvHeap->GetCPUDescriptorHandleForHeapStart());
+
+        const D3D12_GPU_DESCRIPTOR_HANDLE srvGpuHandle =
+            srvHeap->GetGPUDescriptorHandleForHeapStart();
+
+        Camera camera;
+        camera.SetPosition(XMFLOAT3(0.0f, 4.0f, -14.0f));
+
+        ComPtr<ID3D12RootSignature> rootSig = CreateRootSignature(app);
+        ComPtr<ID3D12PipelineState> pso = CreatePso(app, rootSig.Get());
+
+        const std::vector<MeshData> meshes = {
+            Geometry::CreateBox(2.0f, 2.0f, 2.0f),
+            Geometry::CreateSphere(1.4f, 24, 16),
+            Geometry::CreateGrid(30.0f, 30.0f, 20, 20),
+        };
+
+        std::vector<MeshVertex> vertices;
+        std::vector<uint16_t> indices;
+        std::vector<SubMesh> subMeshes;
+        PackMeshes(meshes, vertices, indices, subMeshes);
+
+        const SubMesh& boxMesh = subMeshes[0];
+        const SubMesh& sphereMesh = subMeshes[1];
+        const SubMesh& gridMesh = subMeshes[2];
+
+        ComPtr<ID3D12Resource> vertexBuffer = CreateUploadBuffer(
+            app, vertices.data(), sizeof(MeshVertex) * vertices.size());
+        ComPtr<ID3D12Resource> indexBuffer = CreateUploadBuffer(
+            app, indices.data(), sizeof(uint16_t) * indices.size());
+
+        D3D12_VERTEX_BUFFER_VIEW vbView{};
+        vbView.BufferLocation = vertexBuffer->GetGPUVirtualAddress();
+        vbView.StrideInBytes = sizeof(MeshVertex);
+        vbView.SizeInBytes = static_cast<UINT>(sizeof(MeshVertex) * vertices.size());
+
+        D3D12_INDEX_BUFFER_VIEW ibView{};
+        ibView.BufferLocation = indexBuffer->GetGPUVirtualAddress();
+        ibView.Format = DXGI_FORMAT_R16_UINT;
+        ibView.SizeInBytes = static_cast<UINT>(sizeof(uint16_t) * indices.size());
+
+        const UINT kObjectCount = 11;
+        const UINT cbStride = AlignTo256(sizeof(ObjectConstants));
+        const UINT cbSlots = kObjectCount * kFrameCount;
+        ComPtr<ID3D12Resource> constantBuffer =
+            CreateUploadBuffer(app, nullptr, cbStride * cbSlots);
+
+        uint8_t* cbPtr = nullptr;
+        D3D12_RANGE noRead{ 0, 0 };
+        Check(constantBuffer->Map(0, &noRead, reinterpret_cast<void**>(&cbPtr)), "Map(CB)");
+
+        std::printf("\n--- 메시 ---\n");
+        std::printf("MeshVertex : %zu 바이트 (위치12 + 법선12 + UV8 + 색16)\n",
+                    sizeof(MeshVertex));
+        std::printf("상자   : 정점 %4u · 삼각형 %4u   (면마다 법선이 달라 24 정점)\n",
+                    meshes[0].VertexCount(), meshes[0].IndexCount() / 3);
+        std::printf("구     : 정점 %4u · 삼각형 %4u\n",
+                    meshes[1].VertexCount(), meshes[1].IndexCount() / 3);
+        std::printf("격자   : 정점 %4u · 삼각형 %4u\n",
+                    meshes[2].VertexCount(), meshes[2].IndexCount() / 3);
+        std::printf("한 버퍼에 합침 : 정점 %zu · 인덱스 %zu\n",
+                    vertices.size(), indices.size());
+
+        while (AppPump(app))
+        {
+            const float t = app.TotalTime;
+            UpdateCamera(camera, app.DeltaTime);
+
+            const float aspect = static_cast<float>(app.Width) /
+                                 static_cast<float>(app.Height);
+            camera.SetLens(XMConvertToRadians(60.0f), aspect, 0.1f, 300.0f);
+            const XMMATRIX viewProj = camera.ViewProj();
+
+            const UINT slotBase = static_cast<UINT>(app.Frame % kFrameCount) * kObjectCount;
+
+            XMMATRIX worlds[kObjectCount];
+            for (UINT i = 0; i < 5; ++i)
+            {
+                const float x = (static_cast<float>(i) - 2.0f) * 3.4f;
+                worlds[i] = XMMatrixRotationY(t * 0.6f + i * 0.5f) *
+                            XMMatrixTranslation(x, 1.2f, -3.0f);
+                worlds[5 + i] = XMMatrixRotationY(t * 0.3f) *
+                                XMMatrixTranslation(x, 1.6f, 3.5f);
+            }
+            worlds[10] = XMMatrixIdentity();
+
+            for (UINT i = 0; i < kObjectCount; ++i)
+            {
+                ObjectConstants cb{};
+                XMStoreFloat4x4(&cb.World, XMMatrixTranspose(worlds[i]));
+                XMStoreFloat4x4(&cb.WorldViewProj, XMMatrixTranspose(worlds[i] * viewProj));
+
+                if (i < 5)
+                {
+                    cb.TexTransform = (i == 4) ? XMFLOAT4(4.0f, 4.0f, 0.0f, 0.0f)
+                                               : XMFLOAT4(2.0f, 2.0f, -0.5f, -0.5f);
+                    cb.SamplerIndex = static_cast<float>(i % 4);
+                }
+                else if (i < 10)
+                {
+                    const float repeat = 1.0f + (i - 5) * 2.0f;
+                    cb.TexTransform = XMFLOAT4(repeat, repeat, 0.0f, 0.0f);
+                    cb.SamplerIndex = 0.0f;
+                }
+                else
+                {
+                    cb.TexTransform = XMFLOAT4(24.0f, 24.0f, 0.0f, 0.0f);
+                    cb.SamplerIndex = 0.0f;
+                }
+
+                std::memcpy(cbPtr + static_cast<size_t>(slotBase + i) * cbStride,
+                            &cb, sizeof(cb));
+            }
+
+            const float clearColor[4] = { 0.06f, 0.07f, 0.09f, 1.0f };
+            BeginFrame(app, clearColor);
+
+            ID3D12DescriptorHeap* heaps[] = { srvHeap.Get() };
+            app.CmdList->SetDescriptorHeaps(1, heaps);
+
+            app.CmdList->SetGraphicsRootSignature(rootSig.Get());
+            app.CmdList->SetPipelineState(pso.Get());
+
+            app.CmdList->SetGraphicsRootDescriptorTable(1, srvGpuHandle);
+
+            app.CmdList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            app.CmdList->IASetVertexBuffers(0, 1, &vbView);
+            app.CmdList->IASetIndexBuffer(&ibView);
+
+            for (UINT i = 0; i < kObjectCount; ++i)
+            {
+                const SubMesh& sub = (i < 5) ? boxMesh
+                                   : (i < 10) ? sphereMesh
+                                              : gridMesh;
+
+                app.CmdList->SetGraphicsRootConstantBufferView(
+                    0, constantBuffer->GetGPUVirtualAddress() +
+                       static_cast<UINT64>(slotBase + i) * cbStride);
+
+                app.CmdList->DrawIndexedInstanced(
+                    sub.IndexCount, 1, sub.StartIndex, sub.BaseVertex, 0);
+            }
+
+            EndFrame(app);
+        }
+
+        constantBuffer->Unmap(0, nullptr);
+        AppShutdown(app);
+    }
+    catch (const std::exception& e)
+    {
+        std::printf("\n[에러] %s\n", e.what());
+        return 1;
+    }
+
+    return 0;
+}

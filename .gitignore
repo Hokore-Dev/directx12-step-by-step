@@ -1,0 +1,23 @@
+# 빌드 산출물 — build.bat 이 생성한다
+build/
+
+# MSVC 부산물
+#
+# 주의 — *.obj 는 MSVC 오브젝트 파일뿐 아니라 Wavefront OBJ 모델도 잡는다.
+# 3D 메시를 에셋으로 넣을 일이 생기면 그 경로를 !directx12/.../*.obj 로 되살려야 한다.
+# (지금은 저장소에 OBJ 모델이 없어서 문제없다)
+*.obj
+*.exe
+*.pdb
+*.ilk
+*.log
+
+# Visual Studio / VS Code
+.vs/
+.vscode/
+*.user
+
+# 기타 컴파일러
+*.o
+*.out
+a.out
