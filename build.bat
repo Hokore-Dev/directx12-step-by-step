@@ -37,12 +37,13 @@ REM ---- make sure cl.exe is available ----
 where cl.exe >nul 2>&1
 if not errorlevel 1 goto have_cl
 
-set "VS=C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Auxiliary\Build\vcvars64.bat"
+set "VS=C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat"
+if not exist "%VS%" set "VS=C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Auxiliary\Build\vcvars64.bat"
 if not exist "%VS%" set "VS=C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat"
 if not exist "%VS%" set "VS=C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
 if not exist "%VS%" set "VS=C:\Program Files\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
 if not exist "%VS%" (
-    echo [ERROR] Visual Studio 2022 with "Desktop development with C++" not found.
+    echo [ERROR] Visual Studio 2026 or 2022 with "Desktop development with C++" not found.
     exit /b 1
 )
 set "PATH=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer;%PATH%"
